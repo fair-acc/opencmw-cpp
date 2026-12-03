@@ -502,6 +502,9 @@ public:
     // test interface
 
     bool processMessages() {
+        if (_restServer) {
+            _restServer->handleExpiry();
+        }
         for (std::size_t i = kNumberOfZmqSockets; i < _pollerItems.size(); ++i) {
             const auto read  = _pollerItems[i].revents & ZMQ_POLLIN;
             const auto write = _pollerItems[i].revents & ZMQ_POLLOUT;
@@ -538,7 +541,8 @@ public:
         }
 
         // N.B. block until data arrived or for at most one heart-beat interval
-        return zmq::invoke(zmq_poll, _pollerItems.data(), static_cast<int>(_pollerItems.size()), settings.heartbeatInterval.count()).isValid();
+        const auto timeout = _restServer ? _restServer->pollTimeout(settings.heartbeatInterval) : settings.heartbeatInterval;
+        return zmq::invoke(zmq_poll, _pollerItems.data(), static_cast<int>(_pollerItems.size()), timeout.count()).isValid();
     }
 
     void cleanup() {

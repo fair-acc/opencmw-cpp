@@ -1128,6 +1128,9 @@ struct Http3Session : public SessionBase<Http3Session<TServer>, std::int64_t>, p
         size_t next_pkts_recv = 1;
     } _close_wait;
 
+    bool          _wantsWrite = false;
+    ngtcp2_tstamp _expiry     = std::numeric_limits<ngtcp2_tstamp>::max();
+
     struct {
         bool   send_blocked     = false;
         size_t num_blocked      = 0;
@@ -1258,6 +1261,7 @@ struct Http3Session : public SessionBase<Http3Session<TServer>, std::int64_t>, p
             HTTP_DBG("Server::H3: nghttp3_conn_submit_response for stream ID {} failed: {}", streamId, nghttp3_strerror(rc));
             this->_responsesByStreamId.erase(streamId);
         }
+        _wantsWrite = true;
     }
 
     void sendResponse(std::int64_t streamId, int responseCode, Message &&responseMessage, std::vector<nghttp2_nv> extraHeaders = {}) {
@@ -1301,6 +1305,7 @@ struct Http3Session : public SessionBase<Http3Session<TServer>, std::int64_t>, p
             HTTP_DBG("Server::H3: nghttp3_conn_submit_response for stream ID {} failed: {}", streamId, nghttp2_strerror(rc));
             this->_responsesByStreamId.erase(streamId);
         }
+        _wantsWrite = true;
     }
 
     int init(const Endpoint &ep, const Address &local_addr, const sockaddr *sa, socklen_t salen, const ngtcp2_cid *dcid, const ngtcp2_cid *scid, const ngtcp2_cid *ocid, std::span<const std::uint8_t> token, ngtcp2_token_type token_type, std::uint32_t version, TLSServerContext &tls_ctx) {
@@ -1484,6 +1489,7 @@ struct Http3Session : public SessionBase<Http3Session<TServer>, std::int64_t>, p
 
         ngtcp2_settings settings;
         ngtcp2_settings_default(&settings);
+        settings.initial_ts = timestamp();
         settings.token      = token.data();
         settings.tokenlen   = token.size();
         settings.token_type = token_type;
@@ -1846,12 +1852,20 @@ struct Http3Session : public SessionBase<Http3Session<TServer>, std::int64_t>, p
             return handle_error();
         }
 
+        update_timer();
+        _wantsWrite = true;
         return 0;
     }
 
     void start_draining_period() {
         HTTP_DBG("Server::H3::start_draining_period");
-        _state = State::Draining;
+        _state      = State::Draining;
+        _wantsWrite = false;
+        _expiry     = timestamp() + 3 * ngtcp2_conn_get_pto(_conn);
+    }
+
+    void update_timer() {
+        _expiry = ngtcp2_conn_get_expiry(_conn);
     }
 
     int on_stream_stop_sending(std::int64_t stream_id) {
@@ -1912,10 +1926,12 @@ struct Http3Session : public SessionBase<Http3Session<TServer>, std::int64_t>, p
             }
         }
 
+        _wantsWrite = false;
         if (auto rv = write_streams(); rv != 0) {
             return rv;
         }
 
+        update_timer();
         return 0;
     }
 
@@ -1933,14 +1949,37 @@ struct Http3Session : public SessionBase<Http3Session<TServer>, std::int64_t>, p
             }
             break;
         case State::Closing:
+        case State::Draining:
+            _wantsWrite = false;
+            break;
+        }
+    }
+
+    void timer_handler() {
+        _expiry = std::numeric_limits<ngtcp2_tstamp>::max();
+
+        switch (_state) {
+        case State::Initial: // timeoutcb
+            if (auto rv = ngtcp2_conn_handle_expiry(_conn, timestamp()); rv != 0) {
+                HTTP_DBG("ngtcp2_conn_handle_expiry: {}", ngtcp2_strerror(rv));
+                ngtcp2_ccerr_set_liberr(&_last_error, rv, nullptr, 0);
+                if (handle_error() != NETWORK_ERR_CLOSE_WAIT) {
+                    server_->remove(_conn);
+                }
+                return;
+            }
+            update_timer();
+            _wantsWrite = true;
+            break;
+        case State::Closing:
         case State::Draining: { // close_waitcb
             if (ngtcp2_conn_in_closing_period(_conn)) {
-                HTTP_DBG("Server::H3::write_handler: closing period is over");
+                HTTP_DBG("Server::H3::timer_handler: closing period is over");
                 server_->remove(_conn);
                 return;
             }
             if (ngtcp2_conn_in_draining_period(_conn)) {
-                HTTP_DBG("Server::H3::write_handler: draining period is over");
+                HTTP_DBG("Server::H3::timer_handler: draining period is over");
                 server_->remove(_conn);
                 return;
             }
@@ -1956,6 +1995,7 @@ struct Http3Session : public SessionBase<Http3Session<TServer>, std::int64_t>, p
         assert(gso_size);
 
         _tx.send_blocked = true;
+        _wantsWrite      = true;
 
         auto &p          = _tx.blocked[_tx.num_blocked++];
 
@@ -2180,6 +2220,8 @@ struct Http3Session : public SessionBase<Http3Session<TServer>, std::int64_t>, p
         }
 
         _state         = State::Closing;
+        _wantsWrite    = false;
+        _expiry        = timestamp() + 3 * ngtcp2_conn_get_pto(_conn);
 
         _conn_closebuf = std::make_unique<Buffer>(NGTCP2_MAX_UDP_PAYLOAD_SIZE);
 
@@ -2435,12 +2477,51 @@ struct RestServer {
         }
     }
 
+    std::vector<std::shared_ptr<Http3Session<RestServer>>> h3Sessions(auto pred) const {
+        std::vector<std::shared_ptr<Http3Session<RestServer>>> sessions;
+        for (const auto &session : _h3Sessions | std::views::values) {
+            if (pred(*session) && !std::ranges::contains(sessions, session)) {
+                sessions.push_back(session);
+            }
+        }
+        return sessions;
+    }
+
+    void removeSessions() {
+        std::erase_if(_h3Sessions, [this](const auto &pair) {
+            return std::ranges::contains(_sessionsToRemove, pair.first);
+        });
+        _sessionsToRemove.clear();
+    }
+
+    void handleExpiry() {
+        const auto now = timestamp();
+        for (const auto &session : h3Sessions([now](const auto &s) { return s._expiry <= now; })) {
+            session->timer_handler();
+        }
+        removeSessions();
+    }
+
+    std::chrono::milliseconds pollTimeout(std::chrono::milliseconds limit) const {
+        auto expiry = std::numeric_limits<ngtcp2_tstamp>::max();
+        for (const auto &session : _h3Sessions | std::views::values) {
+            expiry = std::min(expiry, session->_expiry);
+        }
+        const auto now = timestamp();
+        if (expiry <= now) {
+            return std::chrono::milliseconds(0);
+        }
+        const auto left = std::min<ngtcp2_tstamp>(expiry - now, static_cast<ngtcp2_tstamp>(std::chrono::nanoseconds(limit).count()));
+        return std::chrono::ceil<std::chrono::milliseconds>(std::chrono::nanoseconds(left));
+    }
+
     void populatePollerItems(std::vector<zmq_pollitem_t> &items) {
         if (_tcpServerSocket.fd != -1) {
             items.push_back(zmq_pollitem_t{ nullptr, _tcpServerSocket.fd, ZMQ_POLLIN, 0 });
         }
         if (_quicServerSocket.fd != -1) {
-            items.push_back(zmq_pollitem_t{ nullptr, _quicServerSocket.fd, ZMQ_POLLIN | ZMQ_POLLOUT, 0 });
+            const auto wantsWrite = std::ranges::any_of(_h3Sessions | std::views::values, [](const auto &session) { return session->_wantsWrite; });
+            items.push_back(zmq_pollitem_t{ nullptr, _quicServerSocket.fd, static_cast<short>(ZMQ_POLLIN | (wantsWrite ? ZMQ_POLLOUT : 0)), 0 });
         }
         for (const auto &[_, session] : _h2Sessions) {
             const auto wantsRead  = session->wantsToRead();
@@ -2481,14 +2562,11 @@ struct RestServer {
                 on_read();
             }
             if (write) {
-                for (auto &session : _h3Sessions | std::views::values) {
+                for (const auto &session : h3Sessions([](const auto &s) { return s._wantsWrite; })) {
                     session->write_handler();
                 }
-                std::erase_if(_h3Sessions, [this](const auto &pair) {
-                    return std::ranges::contains(_sessionsToRemove, pair.first);
-                });
-                _sessionsToRemove.clear();
             }
+            removeSessions();
             std::vector<Message> messages;
             for (const auto &dcid : _touchedSessions) {
                 auto sessionIt = _h3Sessions.find(dcid);

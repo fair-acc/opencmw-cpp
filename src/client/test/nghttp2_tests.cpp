@@ -466,6 +466,15 @@ TEST_CASE("HTTPS", "[http2]") {
     REQUIRE(waitFor(responseCount, 3));
 }
 
+TEST_CASE("HTTP/3 idle poll", "[http3]") {
+    auto server = RestServer::sslWithBuffers(testServerCertificates.serverCertificate, testServerCertificates.serverKey);
+    REQUIRE(server);
+    REQUIRE(server->bind(majordomo::rest::Settings{ .port = kServerPort }));
+    std::vector<zmq_pollitem_t> items;
+    server->populatePollerItems(items);
+    REQUIRE(zmq_poll(items.data(), static_cast<int>(items.size()), 0) == 0);
+}
+
 TEST_CASE("GET/SET", "[http2]") {
     auto    serverThread = std::jthread([](std::stop_token stopToken) {
         RestServer server;
