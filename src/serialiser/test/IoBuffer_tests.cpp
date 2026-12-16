@@ -115,10 +115,10 @@ TEST_CASE("IoBuffer(&&other) constructor", "[IoBuffer]") {
     REQUIRE(opencmw::debug::alloc == opencmw::debug::dealloc); // a memory leak occurred
 }
 
-TEST_CASE("IoBuffer copy construction (IoBuffer c = b)", "[IoBuffer]") {
+TEST_CASE("IoBuffer c = other - constructor", "[IoBuffer]") {
     opencmw::debug::resetStats();
     {
-        opencmw::debug::Timer timer("IoBuffer copy construction (IoBuffer c = b)", 30);
+        opencmw::debug::Timer timer("IoBuffer c = other - constructor", 30);
 
         opencmw::IoBuffer     b(100);
         REQUIRE(b.size() == 0);
@@ -481,7 +481,7 @@ struct CountingReallocator : opencmw::Reallocator {
 };
 } // namespace
 
-TEST_CASE("IoBuffer retains custom resources through copies and ownership transfers", "[IoBuffer, PMR]") {
+TEST_CASE("IoBuffer custom resource - copy and move", "[IoBuffer, PMR]") {
     using opencmw::IoBuffer;
     TrackingResource first;
     TrackingResource second;
@@ -557,7 +557,7 @@ TEST_CASE("IoBuffer retains custom resources through copies and ownership transf
     REQUIRE(second.live.empty());
 }
 
-TEST_CASE("IoBuffer preserves realloc for derived and explicitly described resources", "[IoBuffer, PMR]") {
+TEST_CASE("IoBuffer Reallocator - realloc", "[IoBuffer, PMR]") {
     using opencmw::IoBuffer;
     const int construction = GENERATE(0, 1, 2, 3, 4, 5);
     CAPTURE(construction);
@@ -607,7 +607,7 @@ TEST_CASE("IoBuffer preserves realloc for derived and explicitly described resou
     REQUIRE(ordinary.live.empty());
 }
 
-TEST_CASE("IoBuffer wrapper copies select the current default and then retain it", "[IoBuffer, PMR]") {
+TEST_CASE("IoBuffer wrap - copy", "[IoBuffer, PMR]") {
     using opencmw::IoBuffer;
     const int construction = GENERATE(0, 1, 2, 3, 4, 5, 6);
     CAPTURE(construction);
@@ -671,7 +671,7 @@ TEST_CASE("IoBuffer wrapper copies select the current default and then retain it
     REQUIRE(custom.live.empty());
 }
 
-TEST_CASE("Empty IoBuffer copies recheck the default for built-in resources that cannot allocate", "[IoBuffer, PMR]") {
+TEST_CASE("IoBuffer wrap - empty copy with non-allocating default", "[IoBuffer, PMR]") {
     using opencmw::IoBuffer;
     auto *const                  initial = GENERATE(as<std::pmr::memory_resource *>{}, std::pmr::null_memory_resource(), opencmw::ThrowingAllocator::defaultOwning(), opencmw::ThrowingAllocator::defaultNonOwning());
     TrackingResource             later;
@@ -686,7 +686,7 @@ TEST_CASE("Empty IoBuffer copies recheck the default for built-in resources that
     REQUIRE(second.get<int>() == 42);
 }
 
-TEST_CASE("Empty IoBuffer copies keep a custom PMR default and resize without realloc", "[IoBuffer, PMR]") {
+TEST_CASE("IoBuffer wrap - empty copy with custom default", "[IoBuffer, PMR]") {
     using opencmw::IoBuffer;
     CountingReallocator          custom;
     const RestoreDefaultResource restore{ std::pmr::set_default_resource(&custom) };
@@ -702,7 +702,7 @@ TEST_CASE("Empty IoBuffer copies keep a custom PMR default and resize without re
     REQUIRE(custom.deallocations == 1);
 }
 
-TEST_CASE("IoBuffer explicit same-resource policy disables realloc", "[IoBuffer, PMR]") {
+TEST_CASE("IoBuffer sameResource policy - no realloc", "[IoBuffer, PMR]") {
     using opencmw::IoBuffer;
     CountingReallocator resource;
     {
