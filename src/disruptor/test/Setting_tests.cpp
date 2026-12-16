@@ -77,8 +77,9 @@ TEST_CASE("SettingBase basic tests", "[SettingBase]") {
     auto [r1, t1] = a.commit(42);
     REQUIRE(r1);
     REQUIRE(a.nHistory() == 2);
-    auto commitResult2 = a.commit(43);
+    auto commitResult2 = a.commit(43, t1 + 1ms);
     REQUIRE(commitResult2);
+    REQUIRE(commitResult2.timeStamp == t1 + 1ms);
     REQUIRE(a.nHistory() == 3);
 
     REQUIRE(a.get() == 43);
@@ -87,23 +88,19 @@ TEST_CASE("SettingBase basic tests", "[SettingBase]") {
     REQUIRE(a.get(t1) == 42);
 
     REQUIRE(a.getPendingTransactions().size() == 0);
-    auto [r3, t3] = a.stage(53, "transactionToken#1");
+    auto [r3, t3] = a.stage(53, "transactionToken#1", t1 + 2ms);
     REQUIRE(!r3);
     REQUIRE(a.getPendingTransactions().size() == 1);
     REQUIRE(a.nHistory() == 3);
-#ifdef __clang__ // workaround to ensure t3 != t4 (system_clock::now() must return different values) (issue #368)
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-#endif
-    auto [r4, t4]
-            = a.commit(40);
-    REQUIRE(t3 != t4);
+    auto [r4, t4] = a.commit(40, t1 + 3ms);
+    REQUIRE(t3 < t4);
     REQUIRE(r4);
     REQUIRE(a.nHistory() == 4);
     REQUIRE(a.get(t4) == 40);
     REQUIRE(a.get(t3) == 43); // transaction not yet committed
     REQUIRE(a.get() == 40);   // transaction not yet committed
 
-    auto [r5, t5] = a.commit("transactionToken#1"); // commit transaction
+    auto [r5, t5] = a.commit("transactionToken#1", t1 + 4ms); // commit transaction
     REQUIRE(r5);
     REQUIRE(a.nHistory() == 5);
     REQUIRE(a.get() == 53);
@@ -133,11 +130,11 @@ TEST_CASE("SettingBase basic tests", "[SettingBase]") {
 }
 
 TEST_CASE("SettingBase time-out and expiry", "[SettingBase]") {
-    const auto timeStart = std::chrono::system_clock::now();
     using namespace std::chrono_literals;
     opencmw::SettingBase<int, int, std::string, 16, std::chrono::milliseconds, 100> a;
     REQUIRE(a.nHistory() == 1U);
-    REQUIRE_THROWS_AS(a.get(timeStart), std::out_of_range);
+    const auto beforeHistory = a.get().validSince - 1ms;
+    REQUIRE_THROWS_AS(a.get(beforeHistory), std::out_of_range);
     REQUIRE_THROWS_AS(a.get(1), std::out_of_range);
     REQUIRE_THROWS_AS(a.get(static_cast<int64_t>(-a.nHistory())), std::out_of_range);
     REQUIRE_NOTHROW(a.get(static_cast<int64_t>(-a.nHistory() + 1)));
@@ -198,7 +195,7 @@ TEST_CASE("CtxSetting", "[SettingBase]") {
     auto [r1, t1] = a.commit(NullTimingCtx, 42);
     REQUIRE(r1);
     REQUIRE(a.nHistory() == 2);
-    auto [r2, t2] = a.commit(NullTimingCtx, 43);
+    auto [r2, t2] = a.commit(NullTimingCtx, 43, t1 + std::chrono::milliseconds{ 1 });
     REQUIRE(r2);
     REQUIRE(a.nHistory() == 3);
 
