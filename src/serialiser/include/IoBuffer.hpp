@@ -10,19 +10,9 @@
 #include <array>
 #include <bit>
 #include <cassert>
+#include <concepts>
 #include <cstdint>
-#if defined(_LIBCPP_VERSION) and _LIBCPP_VERSION < 16000
-#include <experimental/memory_resource>
-namespace std {
-namespace pmr {
-using memory_resource = std::experimental::pmr::memory_resource;
-template<typename T>
-using polymorphic_allocator = std::experimental::pmr::polymorphic_allocator<T>;
-}
-} // namespace std::pmr
-#else
 #include <memory_resource>
-#endif
 #include <numeric>
 #include <span>
 #include <stdexcept>
@@ -39,6 +29,7 @@ namespace opencmw {
 
 /* special memory resource which explicitly uses malloc, free and allows the containers
  * using it to call to realloc themselves, because it is not in the allocators API.
+ * Derived resources must also allocate with malloc and free the pointer returned by realloc.
  */
 class Reallocator : public std::pmr::memory_resource {
     void *do_allocate(size_t bytes, size_t /*alignment*/) override {
@@ -93,20 +84,49 @@ public:
     }
 };
 
+namespace detail {
+template<typename Resource>
+concept TypedBufferResource = std::convertible_to<Resource *, std::pmr::memory_resource *> && !std::same_as<Resource, std::pmr::memory_resource>;
+} // namespace detail
+
 struct IoBuffer {
     enum MetaInfo {
         WITH,
         WITHOUT
     };
 
+    enum class ResourcePolicy {
+        sameResource,            // The resource must support allocation for copies and resizing.
+        sameResourceWithRealloc, // Both supplied and allocated storage must be compatible with realloc and free.
+        copyToDefaultResource    // Copies use the current default PMR resource. Resizing the original still uses its own resource.
+    };
+
 private:
-    using Allocator         = std::pmr::polymorphic_allocator<uint8_t>;
-    using ByteBufferPointer = typename std::uint8_t *;
-    Allocator                   _allocator{};
-    ByteBufferPointer           _buffer   = nullptr;
-    mutable std::size_t         _position = 0LU;
-    std::size_t                 _size     = 0LU;
-    std::size_t                 _capacity = 0LU;
+    using Allocator                            = std::pmr::polymorphic_allocator<uint8_t>;
+    using ByteBufferPointer                    = typename std::uint8_t *;
+    std::pmr::memory_resource *_resource       = nullptr;
+    ResourcePolicy             _resourcePolicy = ResourcePolicy::sameResource;
+    ByteBufferPointer          _buffer         = nullptr;
+    mutable std::size_t        _position       = 0LU;
+    std::size_t                _size           = 0LU;
+    std::size_t                _capacity       = 0LU;
+
+    template<std::derived_from<std::pmr::memory_resource> Resource>
+    static ResourcePolicy defaultResourcePolicy(Resource *resource) noexcept {
+        if constexpr (std::derived_from<Resource, Reallocator>) {
+            return ResourcePolicy::sameResourceWithRealloc;
+        } else if constexpr (std::derived_from<Resource, ThrowingAllocator>) {
+            return ResourcePolicy::copyToDefaultResource;
+        } else if constexpr (std::same_as<Resource, std::pmr::memory_resource>) {
+            if (resource == Reallocator::defaultReallocator()) {
+                return ResourcePolicy::sameResourceWithRealloc;
+            }
+            if (resource == std::pmr::null_memory_resource() || resource == ThrowingAllocator::defaultOwning() || resource == ThrowingAllocator::defaultNonOwning()) {
+                return ResourcePolicy::copyToDefaultResource;
+            }
+        }
+        return ResourcePolicy::sameResource;
+    }
 
     constexpr ByteBufferPointer reallocate(const std::size_t capacity) noexcept {
         if (capacity == 0) {
@@ -116,21 +136,21 @@ private:
         } else if (_capacity == capacity && _buffer != nullptr) {
             return _buffer;
         } else if (_buffer == nullptr) {
-            _buffer   = _allocator.allocate(capacity);
+            _buffer   = Allocator{ _resource }.allocate(capacity);
             _capacity = capacity;
             return _buffer;
         }
         const auto oldCapacity = _capacity;
         _capacity = capacity;
-        if (dynamic_cast<Reallocator *>(_allocator.resource())) {
+        if (_resourcePolicy == ResourcePolicy::sameResourceWithRealloc) {
             // N.B. 'realloc' is safe as long as the de-allocation is done via 'free'
             _buffer = static_cast<uint8_t *>(realloc(_buffer, _capacity * sizeof(uint8_t)));
         } else {
             // buffer already exists - copy existing content into newly allocated buffer N.B. maybe larger/smaller
-            auto *tBuffer = _allocator.allocate(_capacity);
+            auto *tBuffer = Allocator{ _resource }.allocate(_capacity);
             // std::memmove(tBuffer, _buffer, std::min(_size, size) * sizeof(uint8_t));
             std::copy(_buffer, _buffer + std::min(_size, _capacity) * sizeof(uint8_t), tBuffer);
-            _allocator.deallocate(_buffer, oldCapacity);
+            Allocator{ _resource }.deallocate(_buffer, oldCapacity);
             _buffer = tBuffer;
         }
         return _buffer;
@@ -138,7 +158,7 @@ private:
 
     constexpr void freeInternalBuffer() {
         if (_buffer != nullptr) {
-            _allocator.deallocate(_buffer, _capacity);
+            Allocator{ _resource }.deallocate(_buffer, _capacity);
             _buffer = nullptr;
         }
     }
@@ -225,12 +245,19 @@ private:
     }
 
 public:
-    [[nodiscard]] explicit IoBuffer(const std::size_t initialCapacity, Allocator allocator = Allocator(Reallocator::defaultReallocator())) noexcept
-        : _allocator{ allocator } {
+    [[nodiscard]] explicit IoBuffer(const std::size_t initialCapacity, Allocator allocator, ResourcePolicy policy) noexcept
+        : _resource(allocator.resource()), _resourcePolicy(policy) {
         if (initialCapacity > 0) {
             reallocate(initialCapacity);
         }
     }
+
+    [[nodiscard]] explicit IoBuffer(const std::size_t initialCapacity) noexcept
+        : IoBuffer(initialCapacity, Reallocator::defaultReallocator()) {}
+
+    template<detail::TypedBufferResource Resource>
+    [[nodiscard]] explicit IoBuffer(const std::size_t initialCapacity, Resource *resource) noexcept
+        : IoBuffer(initialCapacity, Allocator{ resource }, defaultResourcePolicy(resource)) {}
 
     [[nodiscard]] IoBuffer() noexcept
         : IoBuffer(std::size_t{ 0 }) {}
@@ -238,46 +265,77 @@ public:
     [[nodiscard]] explicit IoBuffer(const char *data)
         : IoBuffer(data, data ? std::strlen(data) : 0) {}
 
-    [[nodiscard]] explicit IoBuffer(const char *data, const std::size_t size, Allocator allocator = Allocator(Reallocator::defaultReallocator()))
-        : IoBuffer(size, allocator) {
+    [[nodiscard]] explicit IoBuffer(const char *data, const std::size_t size, Allocator allocator, ResourcePolicy policy)
+        : IoBuffer(size, allocator, policy) {
         _buffer = resize(size);
         std::memmove(_buffer, data, _size);
     }
 
-    [[nodiscard]] explicit IoBuffer(std::span<uint8_t> data, Allocator allocator = ThrowingAllocator::defaultNonOwning())
-        : _allocator(allocator), _buffer(data.data()), _size(data.size()), _capacity(data.size()) {}
+    [[nodiscard]] explicit IoBuffer(const char *data, const std::size_t size)
+        : IoBuffer(data, size, Reallocator::defaultReallocator()) {}
 
-    [[nodiscard]] explicit IoBuffer(std::span<uint8_t> data, bool owning)
-        : IoBuffer(data, Allocator(owning ? ThrowingAllocator::defaultOwning()
-                                          : ThrowingAllocator::defaultNonOwning())) {};
+    template<detail::TypedBufferResource Resource>
+    [[nodiscard]] explicit IoBuffer(const char *data, const std::size_t size, Resource *resource)
+        : IoBuffer(data, size, Allocator{ resource }, defaultResourcePolicy(resource)) {}
 
-    [[nodiscard]] explicit IoBuffer(uint8_t *data, std::size_t size, Allocator allocator = ThrowingAllocator::defaultNonOwning())
-        : IoBuffer({ data, size }, allocator) {};
+    [[nodiscard]] explicit IoBuffer(std::span<uint8_t> data, Allocator allocator, ResourcePolicy policy)
+        : _resource(allocator.resource()), _resourcePolicy(policy), _buffer(data.data()), _size(data.size()), _capacity(data.size()) {}
 
-    [[nodiscard]] explicit IoBuffer(uint8_t *data, std::size_t size, bool owning)
-        : IoBuffer({ data, size }, Allocator(owning ? ThrowingAllocator::defaultOwning() : ThrowingAllocator::defaultNonOwning())) {};
+    [[nodiscard]] explicit IoBuffer(std::span<uint8_t> data)
+        : IoBuffer(data, ThrowingAllocator::defaultNonOwning()) {}
 
-    [[nodiscard]] IoBuffer(const IoBuffer& other) noexcept
-      : IoBuffer(other._capacity, (dynamic_cast<ThrowingAllocator*>(other._allocator.resource()) != nullptr)
-                ? other._allocator.select_on_container_copy_construction(): Allocator(other._allocator.resource()))
-    {
-        _buffer   = resize(other._size);
+    template<detail::TypedBufferResource Resource>
+    [[nodiscard]] explicit IoBuffer(std::span<uint8_t> data, Resource *resource)
+        : IoBuffer(data, Allocator{ resource }, defaultResourcePolicy(resource)) {}
+
+    [[nodiscard]] explicit IoBuffer(std::span<uint8_t> data, std::same_as<bool> auto owning)
+        : IoBuffer(data, owning ? ThrowingAllocator::defaultOwning() : ThrowingAllocator::defaultNonOwning()) {}
+
+    [[nodiscard]] explicit IoBuffer(uint8_t *data, std::size_t size, Allocator allocator, ResourcePolicy policy)
+        : IoBuffer({ data, size }, allocator, policy) {};
+
+    [[nodiscard]] explicit IoBuffer(uint8_t *data, std::size_t size)
+        : IoBuffer(std::span<uint8_t>{ data, size }) {}
+
+    template<detail::TypedBufferResource Resource>
+    [[nodiscard]] explicit IoBuffer(uint8_t *data, std::size_t size, Resource *resource)
+        : IoBuffer(std::span<uint8_t>{ data, size }, resource) {}
+
+    [[nodiscard]] explicit IoBuffer(uint8_t *data, std::size_t size, std::same_as<bool> auto owning)
+        : IoBuffer(std::span<uint8_t>{ data, size }, owning) {}
+
+    // copyToDefaultResource selects the current PMR default even for an empty buffer.
+    // We recognise built-in resources by address. Custom defaults stay with the copy and
+    // subsequent copies, which resize without realloc. The resource must outlive them.
+    // If allocation throws, the program terminates.
+    [[nodiscard]] IoBuffer(const IoBuffer &other) noexcept
+        : _resource(other._resourcePolicy == ResourcePolicy::copyToDefaultResource ? Allocator{}.resource() : other._resource)
+        , _resourcePolicy(other._resourcePolicy == ResourcePolicy::copyToDefaultResource ? defaultResourcePolicy(_resource) : other._resourcePolicy) {
+        if (other._capacity > 0) {
+            reallocate(other._capacity);
+        }
+        _size     = other._size;
         _position = other._position;
-        std::memmove(_buffer, other._buffer, _size * sizeof(uint8_t));
+        if (_size > 0) {
+            std::memmove(_buffer, other._buffer, _size * sizeof(uint8_t));
+        }
     }
 
     [[nodiscard]] IoBuffer(IoBuffer &&other) noexcept
-        : _allocator(other._allocator.resource())
+        : _resource(other._resource)
+        , _resourcePolicy(other._resourcePolicy)
         , _buffer(std::exchange(other._buffer, nullptr))
-        , _position(other._position)
-        , _size(other._size)
-        , _capacity(other._capacity) {}
+        , _position(std::exchange(other._position, 0LU))
+        , _size(std::exchange(other._size, 0LU))
+        , _capacity(std::exchange(other._capacity, 0LU)) {}
 
     constexpr ~IoBuffer() {
         freeInternalBuffer();
     }
 
     constexpr void swap(IoBuffer &other) {
+        std::swap(_resource, other._resource);
+        std::swap(_resourcePolicy, other._resourcePolicy);
         std::swap(_position, other._position);
         std::swap(_size, other._size);
         std::swap(_capacity, other._capacity);

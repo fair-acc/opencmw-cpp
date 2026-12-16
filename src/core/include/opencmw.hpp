@@ -1,6 +1,7 @@
 #ifndef OPENCMW_H
 #define OPENCMW_H
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <charconv>
@@ -8,7 +9,9 @@
 #include <concepts>
 #include <map>
 #include <set>
+#include <source_location>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -458,11 +461,28 @@ constexpr typename T::rep &getAnnotatedMember(T &&annotatedValue) noexcept {
     return std::forward<Type &>(annotatedValue.value()); // perfect forwarding
 }
 
+namespace detail {
+template<typename T>
+consteval std::string_view signatureTypeName() {
+#if defined(__clang__)
+    const std::string_view fn    = std::source_location::current().function_name();
+    const std::size_t      start = fn.find("T = ") + 4;
+    return fn.substr(start, fn.rfind(']') - start);
+#elif defined(__GNUC__)
+    const std::string_view fn    = std::source_location::current().function_name();
+    const std::size_t      start = fn.find("[with T = ") + 10;
+    return fn.substr(start, std::min(fn.find(';', start), fn.rfind(']')) - start);
+#else
+    return "unknown";
+#endif
+}
+} // namespace detail
+
 /* just some helper function to return nicer human-readable type names */
 #pragma clang diagnostic push
 #pragma ide diagnostic ignored "misc-definitions-in-headers"
 // clang-format off
-template<typename T> const std::string_view typeName = typeid(T).name(); // safe fall-back
+template<typename T> const std::string_view typeName = detail::signatureTypeName<T>();
 template<ReflectableClass T> inline constexpr const std::string_view typeName<T> = refl::reflect<T>().name.data;
 
 template<ArithmeticType T> requires is_same_v<std::remove_const_t<T>, int8_t>    inline constexpr const std::string_view typeName<T> = std::is_const_v<T> ? "int8_t const" : "int8_t";
