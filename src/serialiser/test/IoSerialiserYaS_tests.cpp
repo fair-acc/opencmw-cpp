@@ -4,6 +4,7 @@
 #include <catch2/catch.hpp>
 
 #include <algorithm>
+#include <concepts>
 #include <iostream>
 #include <opencmw.hpp>
 #include <string_view>
@@ -174,7 +175,7 @@ TEST_CASE("IoClassSerialiser protocol mismatch", "[IoClassSerialiser]") {
         IoBuffer                  buffer;
         NestedData                data;
         NestedDataWithDifferences data2;
-        REQUIRE(typeid(decltype(data)) != typeid(decltype(data2)));
+        static_assert(!std::same_as<decltype(data), decltype(data2)>);
 
         opencmw::serialise<opencmw::YaS, true>(buffer, data);
 
@@ -236,6 +237,14 @@ TEST_CASE("IoClassSerialiser ExternalModifier tests", "[IoClassSerialiser]") {
     STATIC_REQUIRE(is_private(ExternalModifier::UNKNOWN));
 }
 
+namespace type_name_test {
+struct Plain {};
+enum class Colour {
+    RED,
+    GREEN
+};
+} // namespace type_name_test
+
 TEST_CASE("IoClassSerialiser basic typeName tests", "[IoClassSerialiser]") {
     std::cout << std::unitbuf;
     std::cerr << std::unitbuf;
@@ -292,6 +301,14 @@ TEST_CASE("IoClassSerialiser basic typeName tests", "[IoClassSerialiser]") {
         REQUIRE(typeName<std::string_view> == "string_view");
         REQUIRE(typeName<std::string const> == "string const");
         REQUIRE(typeName<std::string_view const> == "string_view const");
+
+#if defined(__clang__) || defined(__GNUC__)
+        REQUIRE(typeName<type_name_test::Plain> == "type_name_test::Plain");
+        REQUIRE(typeName<type_name_test::Colour> == "type_name_test::Colour");
+#else
+        REQUIRE(typeName<type_name_test::Plain> == "unknown");
+        REQUIRE(typeName<type_name_test::Colour> == "unknown");
+#endif
     }
     REQUIRE(opencmw::debug::dealloc == opencmw::debug::alloc); // a memory leak occurred
     debug::resetStats();

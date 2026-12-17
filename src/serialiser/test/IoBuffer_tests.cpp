@@ -3,15 +3,37 @@
 #pragma ide diagnostic ignored "cppcoreguidelines-avoid-magic-numbers"
 #include <catch2/catch.hpp>
 
+#include <algorithm>
+#include <array>
+#include <concepts>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <memory_resource>
+#include <span>
 #include <string_view>
-#include <version>
+#include <vector>
 
 #include <Debug.hpp>
 #include <Formatter.hpp>
 #include <IoBuffer.hpp>
 
 #define N_SAMPLES 500
+
+namespace {
+template<typename... Args>
+constexpr bool erasedResourcesRequirePolicy = !std::constructible_from<opencmw::IoBuffer, Args..., std::pmr::memory_resource *>
+                                           && !std::constructible_from<opencmw::IoBuffer, Args..., std::pmr::polymorphic_allocator<uint8_t>>
+                                           && std::constructible_from<opencmw::IoBuffer, Args..., std::pmr::memory_resource *, opencmw::IoBuffer::ResourcePolicy>
+                                           && std::constructible_from<opencmw::IoBuffer, Args..., std::pmr::polymorphic_allocator<uint8_t>, opencmw::IoBuffer::ResourcePolicy>;
+
+static_assert(erasedResourcesRequirePolicy<std::size_t>);
+static_assert(erasedResourcesRequirePolicy<const char *, std::size_t>);
+static_assert(erasedResourcesRequirePolicy<std::span<uint8_t>>);
+static_assert(erasedResourcesRequirePolicy<uint8_t *, std::size_t>);
+static_assert(std::constructible_from<opencmw::IoBuffer, std::span<uint8_t>, bool>);
+static_assert(std::constructible_from<opencmw::IoBuffer, uint8_t *, std::size_t, bool>);
+} // namespace
 
 template<typename T>
 constexpr T arraySum(const T &n) {
@@ -93,10 +115,10 @@ TEST_CASE("IoBuffer(&&other) constructor", "[IoBuffer]") {
     REQUIRE(opencmw::debug::alloc == opencmw::debug::dealloc); // a memory leak occurred
 }
 
-TEST_CASE("IoBuffer=other;", "[IoBuffer]") {
+TEST_CASE("IoBuffer c = other - constructor", "[IoBuffer]") {
     opencmw::debug::resetStats();
-    { // test copy constructor
-        opencmw::debug::Timer timer("IoBuffer=other;", 30);
+    {
+        opencmw::debug::Timer timer("IoBuffer c = other - constructor", 30);
 
         opencmw::IoBuffer     b(100);
         REQUIRE(b.size() == 0);
@@ -377,8 +399,6 @@ TEST_CASE("IoBuffer syntax - navigation", "[IoBuffer]") {
     opencmw::debug::resetStats();
 }
 
-// libc++ does not implement monotonic_buffer_resource until somewhere between 15 and 16
-#if not(defined(_LIBCPP_VERSION) and _LIBCPP_VERSION < 16000)
 TEST_CASE("IoBuffer custom buffer", "[IoBuffer, PMR]") {
     using namespace std::literals;
     {
@@ -399,7 +419,304 @@ TEST_CASE("IoBuffer custom buffer", "[IoBuffer, PMR]") {
         REQUIRE(buffer.get<std::string>() == "Hello World!");
     }
 }
-#endif //_LIBCPP_VERSION
+
+namespace {
+struct RestoreDefaultResource {
+    std::pmr::memory_resource *previous;
+    ~RestoreDefaultResource() { std::pmr::set_default_resource(previous); }
+};
+
+struct TrackingResource : std::pmr::memory_resource {
+    struct Allocation {
+        void       *pointer;
+        std::size_t bytes;
+        std::size_t alignment;
+    };
+
+    std::vector<Allocation> live;
+    std::size_t             allocations         = 0;
+    std::size_t             deallocations       = 0;
+    bool                    invalidDeallocation = false;
+
+    ~TrackingResource() override {
+        for (const auto &allocation : live) {
+            std::pmr::new_delete_resource()->deallocate(allocation.pointer, allocation.bytes, allocation.alignment);
+        }
+    }
+
+    void *do_allocate(std::size_t bytes, std::size_t alignment) override {
+        auto *pointer = std::pmr::new_delete_resource()->allocate(bytes, alignment);
+        live.push_back({ pointer, bytes, alignment });
+        ++allocations;
+        return pointer;
+    }
+
+    void do_deallocate(void *pointer, std::size_t bytes, std::size_t alignment) override {
+        const auto allocation = std::ranges::find(live, pointer, &Allocation::pointer);
+        if (allocation == live.end() || allocation->bytes != bytes || allocation->alignment != alignment) {
+            invalidDeallocation = true;
+            return;
+        }
+        std::pmr::new_delete_resource()->deallocate(pointer, bytes, alignment);
+        live.erase(allocation);
+        ++deallocations;
+    }
+
+    bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override { return this == &other; }
+};
+
+struct CountingReallocator : opencmw::Reallocator {
+    std::size_t allocations   = 0;
+    std::size_t deallocations = 0;
+
+    void       *do_allocate(std::size_t bytes, std::size_t) override {
+        ++allocations;
+        return malloc(bytes);
+    }
+
+    void do_deallocate(void *pointer, std::size_t, std::size_t) override {
+        ++deallocations;
+        free(pointer);
+    }
+};
+} // namespace
+
+TEST_CASE("IoBuffer custom resource - copy and move", "[IoBuffer, PMR]") {
+    using opencmw::IoBuffer;
+    TrackingResource first;
+    TrackingResource second;
+    {
+        IoBuffer source{ "abcd", 4, &first };
+        IoBuffer target{ "xy", 2, &second };
+        source.set_position(2);
+
+        SECTION("copy construction and growth") {
+            IoBuffer copy{ source };
+            REQUIRE(first.allocations == 2);
+            REQUIRE(copy.position() == 2);
+            REQUIRE(copy.data() != source.data());
+            copy.reserve(32);
+            REQUIRE(first.allocations == 3);
+            copy.shrink_to_fit();
+            REQUIRE(first.allocations == 4);
+            REQUIRE(copy.capacity() == 4);
+            REQUIRE(copy.asString() == "abcd");
+        }
+        SECTION("copy assignment") {
+            target = source;
+            REQUIRE(first.allocations == 2);
+            REQUIRE(second.deallocations == 1);
+            REQUIRE(target.position() == 2);
+            REQUIRE(target.asString() == "abcd");
+        }
+        SECTION("self copy assignment") {
+            auto &same = source;
+            source     = same;
+            REQUIRE(first.allocations == 2);
+            REQUIRE(source.position() == 2);
+            REQUIRE(source.asString() == "abcd");
+        }
+        SECTION("move construction and reuse") {
+            IoBuffer moved{ std::move(source) };
+            REQUIRE(moved.position() == 2);
+            REQUIRE(moved.asString() == "abcd");
+            REQUIRE(source.empty());
+            REQUIRE(source.position() == 0);
+            REQUIRE(source.capacity() == 0);
+            IoBuffer emptyCopy{ source };
+            REQUIRE(emptyCopy.empty());
+            source.put(42);
+            REQUIRE(first.allocations == 2);
+            REQUIRE(source.get<int>() == 42);
+        }
+        SECTION("move assignment") {
+            target = std::move(source);
+            REQUIRE(second.deallocations == 1);
+            REQUIRE(target.asString() == "abcd");
+            REQUIRE(target.position() == 2);
+            REQUIRE(source.empty());
+            REQUIRE(source.capacity() == 0);
+            source.put(42);
+            REQUIRE(first.allocations == 2);
+            REQUIRE(source.get<int>() == 42);
+        }
+        SECTION("swap") {
+            source.swap(target);
+            source.reserve(32);
+            target.reserve(32);
+            REQUIRE(first.allocations == 2);
+            REQUIRE(second.allocations == 2);
+            REQUIRE(source.asString() == "xy");
+            REQUIRE(target.asString() == "abcd");
+            REQUIRE(target.position() == 2);
+        }
+    }
+    REQUIRE_FALSE(first.invalidDeallocation);
+    REQUIRE_FALSE(second.invalidDeallocation);
+    REQUIRE(first.live.empty());
+    REQUIRE(second.live.empty());
+}
+
+TEST_CASE("IoBuffer Reallocator - realloc", "[IoBuffer, PMR]") {
+    using opencmw::IoBuffer;
+    const int construction = GENERATE(0, 1, 2, 3, 4, 5);
+    CAPTURE(construction);
+    CountingReallocator resource;
+    TrackingResource    ordinary;
+    const auto          makeBuffer = [&]() -> IoBuffer {
+        if (construction == 0) return IoBuffer{ 4, &resource };
+        if (construction == 1) return IoBuffer{ "abcd", 4, &resource };
+        if (construction == 2) return IoBuffer{ 4, static_cast<std::pmr::memory_resource *>(&resource), IoBuffer::ResourcePolicy::sameResourceWithRealloc };
+        if (construction == 3) return IoBuffer{ 4, std::pmr::polymorphic_allocator<uint8_t>{ &resource }, IoBuffer::ResourcePolicy::sameResourceWithRealloc };
+        auto *bytes = static_cast<uint8_t *>(resource.allocate(4, alignof(uint8_t)));
+        if (construction == 4) return IoBuffer{ std::span<uint8_t>{ bytes, 4 }, &resource };
+        return IoBuffer{ bytes, 4, &resource };
+    };
+    {
+        IoBuffer source = makeBuffer();
+        source.resize(4);
+        std::memcpy(source.data(), "abcd", 4);
+        source.reserve(32);
+        REQUIRE(resource.allocations == 1);
+        REQUIRE(source.asString() == "abcd");
+        IoBuffer copy{ source };
+        copy.reserve(64);
+        REQUIRE(resource.allocations == 2);
+        REQUIRE(copy.asString() == "abcd");
+
+        IoBuffer target{ "xy", 2, &ordinary };
+        SECTION("move assignment transfers the realloc policy") {
+            target = std::move(copy);
+            target.reserve(128);
+            REQUIRE(resource.allocations == 2);
+            REQUIRE(ordinary.deallocations == 1);
+            REQUIRE(target.asString() == "abcd");
+        }
+        SECTION("swap transfers both policies") {
+            target.swap(copy);
+            target.reserve(128);
+            copy.reserve(32);
+            REQUIRE(resource.allocations == 2);
+            REQUIRE(ordinary.allocations == 2);
+            REQUIRE(target.asString() == "abcd");
+            REQUIRE(copy.asString() == "xy");
+        }
+    }
+    REQUIRE(resource.deallocations == 2);
+    REQUIRE_FALSE(ordinary.invalidDeallocation);
+    REQUIRE(ordinary.live.empty());
+}
+
+TEST_CASE("IoBuffer wrap - copy", "[IoBuffer, PMR]") {
+    using opencmw::IoBuffer;
+    const int construction = GENERATE(0, 1, 2, 3, 4, 5, 6);
+    CAPTURE(construction);
+    TrackingResource             atConstruction;
+    TrackingResource             atCopy;
+    TrackingResource             later;
+    TrackingResource             custom;
+
+    const RestoreDefaultResource restore{ std::pmr::set_default_resource(&atConstruction) };
+    std::size_t                  releases = 0;
+    {
+        struct DerivedThrowingAllocator : opencmw::ThrowingAllocator {
+            using opencmw::ThrowingAllocator::ThrowingAllocator;
+        } resource{ [&](void *) { ++releases; } };
+        std::array<uint8_t, 4> bytes{ 'a', 'b', 'c', 'd' };
+        const auto             makeBuffer = [&]() -> IoBuffer {
+            if (construction == 1) return IoBuffer{ std::span<uint8_t>{ bytes }, &resource };
+            if (construction == 2) return IoBuffer{ bytes.data(), bytes.size(), &resource };
+            if (construction == 3) return IoBuffer{ std::span<uint8_t>{ bytes }, static_cast<std::pmr::memory_resource *>(&resource), IoBuffer::ResourcePolicy::copyToDefaultResource };
+            if (construction == 4) return IoBuffer{ bytes.data(), bytes.size(), std::pmr::polymorphic_allocator<uint8_t>{ &resource }, IoBuffer::ResourcePolicy::copyToDefaultResource };
+            if (construction == 5) {
+                auto *owned = static_cast<uint8_t *>(malloc(bytes.size()));
+                std::copy(bytes.begin(), bytes.end(), owned);
+                return IoBuffer{ owned, bytes.size(), true };
+            }
+            if (construction == 6) return IoBuffer{ "abcd", 4, &custom, IoBuffer::ResourcePolicy::copyToDefaultResource };
+            return IoBuffer{ bytes };
+        };
+        IoBuffer source = makeBuffer();
+        source.set_position(2);
+        std::pmr::set_default_resource(&atCopy);
+        IoBuffer copy{ source };
+        REQUIRE(atCopy.allocations == 1);
+        REQUIRE(copy.data() != source.data());
+        REQUIRE(copy.position() == 2);
+        std::pmr::set_default_resource(&later);
+        IoBuffer copyOfCopy{ copy };
+        IoBuffer secondCopy{ source };
+        REQUIRE(atConstruction.allocations == 0);
+        REQUIRE(atCopy.allocations == 2);
+        REQUIRE(later.allocations == 1);
+        copy.reserve(32);
+        REQUIRE(atCopy.allocations == 3);
+        REQUIRE(copy.asString() == "abcd");
+        REQUIRE(copyOfCopy.asString() == "abcd");
+        REQUIRE(secondCopy.asString() == "abcd");
+        if (construction == 6) {
+            source.reserve(32);
+            REQUIRE(custom.allocations == 2);
+            REQUIRE(source.asString() == "abcd");
+            REQUIRE(atCopy.allocations == 3);
+            REQUIRE(later.allocations == 1);
+        }
+    }
+    REQUIRE(releases == (construction >= 1 && construction <= 4 ? 1 : 0));
+    REQUIRE_FALSE(atCopy.invalidDeallocation);
+    REQUIRE_FALSE(later.invalidDeallocation);
+    REQUIRE_FALSE(custom.invalidDeallocation);
+    REQUIRE(atCopy.live.empty());
+    REQUIRE(later.live.empty());
+    REQUIRE(custom.live.empty());
+}
+
+TEST_CASE("IoBuffer wrap - empty copy with non-allocating default", "[IoBuffer, PMR]") {
+    using opencmw::IoBuffer;
+    auto *const                  initial = GENERATE(as<std::pmr::memory_resource *>{}, std::pmr::null_memory_resource(), opencmw::ThrowingAllocator::defaultOwning(), opencmw::ThrowingAllocator::defaultNonOwning());
+    TrackingResource             later;
+    const RestoreDefaultResource restore{ std::pmr::set_default_resource(initial) };
+    const IoBuffer               wrapped{ std::span<uint8_t>{} };
+    const IoBuffer               first{ wrapped };
+
+    std::pmr::set_default_resource(&later);
+    IoBuffer second{ first };
+    second.put(42);
+    REQUIRE(later.allocations == 1);
+    REQUIRE(second.get<int>() == 42);
+}
+
+TEST_CASE("IoBuffer wrap - empty copy with custom default", "[IoBuffer, PMR]") {
+    using opencmw::IoBuffer;
+    CountingReallocator          custom;
+    const RestoreDefaultResource restore{ std::pmr::set_default_resource(&custom) };
+    const IoBuffer               wrapped{ std::span<uint8_t>{} };
+    const IoBuffer               first{ wrapped };
+
+    std::pmr::set_default_resource(std::pmr::new_delete_resource());
+    IoBuffer second{ first };
+    second.reserve(4);
+    REQUIRE(custom.allocations == 1);
+    second.reserve(8);
+    REQUIRE(custom.allocations == 2);
+    REQUIRE(custom.deallocations == 1);
+}
+
+TEST_CASE("IoBuffer sameResource policy - no realloc", "[IoBuffer, PMR]") {
+    using opencmw::IoBuffer;
+    CountingReallocator resource;
+    {
+        IoBuffer source{ "abcd", 4, &resource, IoBuffer::ResourcePolicy::sameResource };
+        source.reserve(32);
+        REQUIRE(resource.allocations == 2);
+        IoBuffer copy{ source };
+        copy.reserve(64);
+        REQUIRE(resource.allocations == 4);
+        REQUIRE(source.asString() == "abcd");
+        REQUIRE(copy.asString() == "abcd");
+    }
+    REQUIRE(resource.deallocations == 4);
+}
 
 TEST_CASE("IoBuffer test as String", "[IoBuffer, String]") {
     using namespace std::literals;

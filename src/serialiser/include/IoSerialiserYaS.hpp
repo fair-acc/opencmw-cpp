@@ -219,7 +219,7 @@ struct IoSerialiser<YaS, T> {
         keys.reserve(nElements);
         if constexpr (is_supported_number<K> || is_stringlike<K>) {
             if (yas::getDataTypeId<K>() != keyType) {
-                throw ProtocolException("key type mismatch for field {} - required {} ({}) vs. have {}", field.fieldName, yas::getDataTypeId<K>(), typeid(K).name(), keyType);
+                throw ProtocolException("key type mismatch for field {} - required {} ({}) vs. have {}", field.fieldName, yas::getDataTypeId<K>(), typeName<K>, keyType);
             }
             const auto nElementsCheck = static_cast<uint32_t>(buffer.get<int32_t>());
             if (nElements != nElementsCheck) {
@@ -237,7 +237,7 @@ struct IoSerialiser<YaS, T> {
         const auto valueType = buffer.get<uint8_t>();
         if constexpr (is_supported_number<V> || is_stringlike<V>) {
             if (yas::getDataTypeId<V>() != valueType) {
-                throw ProtocolException("value type mismatch for field {} - required {} ({}) vs. have {}", field.fieldName, yas::getDataTypeId<V>(), typeid(V).name(), valueType);
+                throw ProtocolException("value type mismatch for field {} - required {} ({}) vs. have {}", field.fieldName, yas::getDataTypeId<V>(), typeName<V>, valueType);
             }
             const auto nElementsCheck = static_cast<uint32_t>(buffer.get<int32_t>());
             if (nElements != nElementsCheck) {
