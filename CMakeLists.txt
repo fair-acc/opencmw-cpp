@@ -54,6 +54,8 @@ elseif(EMSCRIPTEN)
     -pthread
     "SHELL:-s PTHREAD_POOL_SIZE=30"
     "SHELL:-s FETCH=1")
+elseif(CMAKE_CXX_COMPILER MATCHES "acpp")
+  message(STATUS "AdaptiveCpp: keeps libstdc++, as GR4 does")
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-stdlib=libc++> $<$<COMPILE_LANGUAGE:CXX>:-fexperimental-library>)
   add_link_options($<$<LINK_LANGUAGE:CXX>:-stdlib=libc++>)
